@@ -1,0 +1,263 @@
+#!/bin/bash
+
+set -u
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENV_FILE="$SCRIPT_DIR/.env"
+
+# Safe KEY=VALUE loader for .env (avoids arbitrary shell execution via `source`)
+if [ -f "$ENV_FILE" ]; then
+  while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    line="${raw_line%$'\r'}"
+    case "$line" in
+      ''|\#*) continue ;;
+    esac
+    if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      val="${BASH_REMATCH[2]}"
+      # Strip matching surrounding single or double quotes
+      if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      fi
+      export "$key=$val"
+    fi
+  done < "$ENV_FILE"
+fi
+
+WORKSPACE_DIR="${LOCAL_MCP_WORKSPACE:-${GEMINI_MCP_WORKSPACE:-$HOME}}"
+PORT="${MCP_PORT:-8765}"
+PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python"
+SERVER_SCRIPT="$SCRIPT_DIR/server.py"
+MCP_LOG="$SCRIPT_DIR/mcp-server.log"
+CF_LOG="$SCRIPT_DIR/cloudflared.log"
+ACTIVITY_LOG="$SCRIPT_DIR/activity.log"
+
+MCP_PID=""
+CF_PID=""
+TAIL_PID=""
+
+kill_with_fallback() {
+  local pid="$1"
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    return
+  fi
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      return
+    fi
+    sleep 0.2
+  done
+  kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+CLEANED_UP=0
+cleanup() {
+  if [ "$CLEANED_UP" -eq 1 ]; then
+    return
+  fi
+  CLEANED_UP=1
+  if [ -n "$TAIL_PID" ] || [ -n "$CF_PID" ] || [ -n "$MCP_PID" ]; then
+    echo ""
+    echo "正在安全关闭本地连接..."
+    kill_with_fallback "$TAIL_PID"
+    kill_with_fallback "$CF_PID"
+    kill_with_fallback "$MCP_PID"
+    echo "已断开连接，可以安全关闭窗口。"
+  fi
+}
+
+on_signal() {
+  cleanup
+  exit 0
+}
+
+trap cleanup EXIT
+trap on_signal INT TERM HUP
+
+clear 2>/dev/null || true
+echo "=================================================="
+echo "   web-ai-local-mcp — 网页 AI 本地开发桥梁"
+echo "=================================================="
+echo ""
+
+# Validate PORT
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo "❌ 无效端口号：$PORT（请在 .env 中设置 1-65535 之间的整数）"
+  read -r -p "按回车键关闭此窗口..."
+  exit 1
+fi
+
+# 1. 检查工作目录是否存在（支持外接硬盘挂载检测）
+if [ ! -d "$WORKSPACE_DIR" ]; then
+  echo "❌ 未检测到项目目录（如使用外接硬盘，请先插上硬盘后重试）："
+  echo "   $WORKSPACE_DIR"
+  echo ""
+  echo "💡 可在 .env 中设置 LOCAL_MCP_WORKSPACE=/你的项目路径"
+  read -r -p "按回车键关闭此窗口..."
+  exit 1
+fi
+echo "✅ 已检测到工作目录：$WORKSPACE_DIR"
+
+# 2. 自动创建虚拟环境并安装依赖（首次运行）
+if [ ! -x "$PYTHON_BIN" ]; then
+  echo "📦 首次运行，正在创建 Python 虚拟环境并安装依赖..."
+  python3 -m venv "$SCRIPT_DIR/.venv" || {
+    echo "❌ 创建虚拟环境失败，请确认已安装 Python 3.10+"
+    read -r -p "按回车键关闭此窗口..."
+    exit 1
+  }
+  "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" || {
+    echo "❌ 安装依赖失败，请检查网络连接"
+    read -r -p "按回车键关闭此窗口..."
+    exit 1
+  }
+fi
+
+# 3. 检查 cloudflared
+CLOUDFLARED_BIN="$(command -v cloudflared || true)"
+if [ -z "$CLOUDFLARED_BIN" ]; then
+  for candidate in /opt/homebrew/bin/cloudflared /usr/local/bin/cloudflared; do
+    if [ -x "$candidate" ]; then
+      CLOUDFLARED_BIN="$candidate"
+      break
+    fi
+  done
+fi
+
+if [ -z "$CLOUDFLARED_BIN" ]; then
+  echo "❌ 未找到 cloudflared，请先安装：brew install cloudflared"
+  read -r -p "按回车键关闭此窗口..."
+  exit 1
+fi
+
+# 4. 清理同端口旧实例（等待端口彻底释放）
+EXISTING_PIDS="$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
+if [ -n "$EXISTING_PIDS" ]; then
+  for pid in $EXISTING_PIDS; do
+    CMD_LINE="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    if echo "$CMD_LINE" | grep -q "server.py"; then
+      echo "ℹ️  检测到旧的本地 MCP 服务 (PID $pid)，正在重启..."
+      kill_with_fallback "$pid"
+    else
+      echo "❌ 本地端口 $PORT 已被其他程序占用（PID: $pid - $CMD_LINE）。"
+      read -r -p "按回车键关闭此窗口..."
+      exit 1
+    fi
+  done
+fi
+
+# 5. 获取或生成 32 位随机密钥
+SECRET="$(LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --print-secret)"
+if [ -z "$SECRET" ]; then
+  echo "❌ 生成或读取 32 位随机密钥失败。"
+  read -r -p "按回车键关闭此窗口..."
+  exit 1
+fi
+
+# 6. 启动本地 MCP 服务（兼容 macOS 默认 Bash 3.2 空数组展开）
+echo "🚀 正在启动本地 MCP 服务 (127.0.0.1:$PORT)..."
+: > "$MCP_LOG"
+EXTRA_ARGS=()
+if [ "${MCP_REQUIRE_CHANGE_SUMMARY:-0}" = "1" ] || [ "${MCP_REQUIRE_CHANGE_SUMMARY:-0}" = "true" ]; then
+  EXTRA_ARGS+=("--require-change-summary")
+fi
+if [ "${MCP_ALLOW_GUI_SUDO:-0}" = "1" ] || [ "${MCP_ALLOW_GUI_SUDO:-0}" = "true" ]; then
+  EXTRA_ARGS+=("--allow-gui-sudo")
+fi
+LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host 127.0.0.1 --port "$PORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} > "$MCP_LOG" 2>&1 &
+MCP_PID=$!
+
+SERVER_READY=0
+for _ in $(seq 1 40); do
+  if ! kill -0 "$MCP_PID" 2>/dev/null; then
+    break
+  fi
+  if curl --noproxy '*' -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && kill -0 "$MCP_PID" 2>/dev/null; then
+    SERVER_READY=1
+    break
+  fi
+  sleep 0.3
+done
+
+if [ "$SERVER_READY" -ne 1 ]; then
+  echo "❌ 本地 MCP 服务启动失败，日志如下："
+  tail -n 20 "$MCP_LOG" 2>/dev/null || true
+  read -r -p "按回车键关闭此窗口..."
+  exit 1
+fi
+echo "✅ 本地 MCP 服务已就绪"
+
+# 7. 启动 Cloudflare 临时安全隧道（默认强制 HTTP/2，避免代理环境下 QUIC 断流报 530）
+echo "🌐 正在连接 Cloudflare 临时安全隧道（HTTP/2 模式），请稍等几秒..."
+: > "$CF_LOG"
+"$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$PORT" > "$CF_LOG" 2>&1 &
+CF_PID=$!
+
+TUNNEL_BASE=""
+for _ in $(seq 1 60); do
+  if ! kill -0 "$CF_PID" 2>/dev/null; then
+    break
+  fi
+  TUNNEL_BASE="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+  if [ -n "$TUNNEL_BASE" ]; then
+    break
+  fi
+  sleep 0.5
+done
+
+if [ -z "$TUNNEL_BASE" ]; then
+  echo "❌ 未能获取到 Cloudflare 隧道网址，请检查网络或代理后重试。日志如下："
+  tail -n 20 "$CF_LOG" 2>/dev/null || true
+  read -r -p "按回车键关闭此窗口..."
+  exit 1
+fi
+
+FULL_MCP_URL="${TUNNEL_BASE}/mcp/${SECRET}"
+printf '%s' "$FULL_MCP_URL" | pbcopy 2>/dev/null || true
+
+echo ""
+echo "======================================================================"
+echo "🎉 连接已成功启动！请把下面这整行网址粘贴到网页 AI 的自定义 MCP："
+echo ""
+echo "  $FULL_MCP_URL"
+echo ""
+echo "📋 （macOS 已自动复制到剪贴板，建议等待 5～10 秒 DNS 生效后再粘贴连接）"
+echo ""
+echo "👀 本机实时改动监控页（仅限本机浏览器打开，支持按项目筛选与红绿 Diff）："
+echo "  http://127.0.0.1:${PORT}/activity"
+echo ""
+echo "💡 提示："
+echo "  1. Gemini 网页版不支持直接修改已有 MCP 网址，重开隧道后需先删除旧连接再重新添加。"
+echo "  2. 连上后建议将关联应用权限设为「始终允许」，避免每次操作反复弹窗。"
+echo "  3. 用完按 Control + C 或直接关闭此窗口即可安全断开。"
+echo "======================================================================"
+echo ""
+echo "📡 实时操作播报（网页 AI 修改文件或执行命令时会立刻显示在下方）："
+echo ""
+
+touch "$ACTIVITY_LOG"
+tail -n 0 -f "$ACTIVITY_LOG" &
+TAIL_PID=$!
+
+# 同时监控本地 MCP 服务与 Cloudflare 隧道，任一异常退出即提示并清理
+while true; do
+  if ! kill -0 "$MCP_PID" 2>/dev/null; then
+    echo ""
+    echo "⚠️  本地 MCP 服务已意外退出，日志最后 15 行："
+    tail -n 15 "$MCP_LOG" 2>/dev/null || true
+    break
+  fi
+  if ! kill -0 "$CF_PID" 2>/dev/null; then
+    echo ""
+    echo "⚠️  Cloudflare 隧道已退出。"
+    break
+  fi
+  sleep 2
+done
+read -r -p "按回车键关闭此窗口..."

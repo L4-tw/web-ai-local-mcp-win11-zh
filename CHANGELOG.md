@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to `web-ai-local-mcp` are documented in this file.
+
+## [v1.3.1-win-zhTW] - 2026-12-05（Windows 11 移植與台灣繁體中文在地化）
+
+### 新增
+- `win_compat.py`：Windows 相容層（終端機 UTF-8、PowerShell `-EncodedCommand`／cmd 指令組裝、`taskkill /T /F` 處理程序樹清理、UTF-8 失敗時退回 OEM 字碼頁解碼）。
+- `launcher.py` + `start.bat`：取代 `start.sh` 的 Windows 一鍵啟動器（`.bat` 維持純 ASCII，中文提示由 Python 輸出）；以 Job Object 綁定子處理程序、自動複製隧道網址到剪貼簿並寫入 `last_mcp_url.txt`。
+- `.env` 新增 `MCP_SHELL`（powershell / pwsh / cmd）與 `CLOUDFLARED_BIN`。
+
+### 變更
+- 預設連接埠由 `8765` 改為 `18204`（避開 Windows Hyper-V／WinNAT 保留區）。
+- `safety.py` 新增 Windows 關鍵路徑保護（磁碟根目錄、`C:\Windows`、`Program Files`、`Program Files (x86)`、`ProgramData`、`C:\Users`、家目錄、工作區根目錄，大小寫不敏感）與 PowerShell／cmd 高風險指令攔截。
+- `run_admin_command` 改為「完整指令確認視窗 + Windows UAC」授權（預設關閉）。
+- `edit_file` 相容 CRLF 檔案；`write_file` 保留原始換行字元。
+- 所有終端機輸出、工具回傳訊息、`/activity` 監控頁、README 與 `.env.example` 改為台灣繁體中文，並移除表情符號。
+
+## [v1.3.1] - 2026-12-05
+
+### Security & Bug Fixes (from independent code review)
+- **修复 `start.sh` 在 macOS 默认 Bash 3.2 下的崩溃问题**：修复 `set -u` 开启时默认空数组 `EXTRA_ARGS=()` 触发 `unbound variable` 报错的问题；新增安全 `.env` 逐行解析、`curl --noproxy '*'` 本机健康检查、`umask 077` 私有日志权限，以及同时监控本地 MCP 与 Cloudflare 隧道双进程退出。
+- **加固 `/activity` 本机访问与防 XSS/CSRF**：
+  - `is_local_only_request()` 改为严格精确匹配主机名（`127.0.0.1` / `localhost` / `[::1]`），拦截 `localhost.example.com` 类前缀绕过；
+  - `/activity/rename` 强制校验 `application/json` 与同源头（`Origin` / `Sec-Fetch-Site`），防止跨站 CSRF；
+  - 移除前端内联 `onclick` 字符串拼接，改用 DOM `textContent` + `addEventListener` 并补全 `"`/`'` 转义，彻底消除存储型 XSS；同时新增渲染签名比对，避免轮询每 2 秒打断选中复制。
+- **修复 macOS 大小写不敏感路径绕过与 `safety.py` 边界**：`is_protected_write_path()` 在 macOS 下改为大小写不敏感匹配；`DEFAULT_WORKSPACE` 统一 `.resolve()`；补全 `/private/etc`、`/private/var` 保护，修复 `env KEY=VAL rm -rf` 与 `dd of=/dev/null` 误杀。
+- **加固密钥与日志安全**：`.mcp_secret` 改为 `os.open(..., 0o600)` 原子创建；启动日志中的 32 位密钥自动脱敏，不再明文落盘到 `mcp-server.log`。
+- **优化后台任务与管理员弹窗可靠性**：
+  - 超过 800 字符的管理员命令直接拒绝（不再截断预览，确保所见即所执）；确认弹窗自动置顶并支持 `giving up after 115` 自动收起；超时后正确 `wait()` 回收子进程；
+  - 后台任务 `asyncio.Task` 持有强引用，启动后父进程立即关闭 `log_fp`，进程退出时 `atexit` 自动清理未结束子进程与临时日志；`get_background_job` 与启动日志加载改为文件末尾 `seek` 读取，避免大日志 OOM。
+- **修复 `list_skills` 统计顺序、UTF-16 `.strings` 误判与 Frontmatter 缩进解析**。
+
+## [v1.3.0] - 2026-12-05
+
+### Added
+- **后台长任务管理 (`start_background_command` & `get_background_job`)**：支持将耗时较长的 `xcodebuild` / `swift test` 等命令放入后台运行并立即返回 `job_id`，通过纯只读的 `get_background_job` 等待进度并读取最新日志尾部，避免隧道超时和 `for/sleep` 轮询触发的风控弹窗。
+- **可选的 macOS 原生弹窗授权 `sudo` (`MCP_ALLOW_GUI_SUDO=1`)**：默认关闭；开启后暴露 `run_admin_command`，先在 Mac 桌面弹出完整命令确认框，再由 macOS 系统原生密码/指纹框完成授权，密码全程不经过 AI 也不落盘，且毁灭性红线命令依然死锁拦截。
+- **标准 MCP `ToolAnnotations`**：为 5 个只读工具标明 `readOnlyHint: true, destructiveHint: false`，减少网页 AI 误将只读操作归入「写入/删除」及多余的权限弹窗。
+- **本机实时改动监控页 (`/activity`)**：
+  - 严格限制仅本机 `127.0.0.1` 访问（经过 Cloudflare 隧道直接 `403` 拦截）；
+  - 自动按所属项目/仓库名归类（支持 Git 根目录与 worktree），解决无状态 MCP 客户端会话分裂问题，并支持点击 `✎` 自定义标签名；
+  - 默认展示全部操作（含读取/搜索/Skills），支持一键切换「只看文件改动 & 命令」并展开查看红绿代码 Diff。
+- **可选的回复改动清单开关 (`MCP_REQUIRE_CHANGE_SUMMARY=1`)**：默认关闭，按需开启。
+
+### Changed
+- 项目正式更名为 `web-ai-local-mcp`，支持通用环境变量 `LOCAL_MCP_WORKSPACE`（兼容旧变量 `GEMINI_MCP_WORKSPACE`）。
+- `start.sh` 默认强制使用 `cloudflared --protocol http2`，避免代理环境下 QUIC 断流导致 `530` 报错。
+- 完善 `README.md` 实战避坑指南（包括 Gemini 网页版更新临时网址需先删后加、连上后将工具权限改为「始终允许」等）。
+
+## [v1.0.0] - 2026-12-05
+
+### Added
+- 首个开源版本：基于 Streamable HTTP + `cloudflared` 零域名临时隧道 + 32 位随机路径密钥的本地 MCP 桥梁。
+- 支持跨盘/外接硬盘文件读写、正则搜索、异步 `run_command` 命令执行、Antigravity Skills / `AGENTS.md` 自动发现与破坏性命令安全护栏。

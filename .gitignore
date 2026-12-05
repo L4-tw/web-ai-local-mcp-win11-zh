@@ -1,0 +1,22 @@
+# Secrets & local config
+.env
+.mcp_secret
+last_mcp_url.txt
+_e2e_test/
+
+# Python environment & cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime logs & activity history
+*.log
+*.jsonl
+session_names.json
+group_names.json
+
+# macOS junk
+.DS_Store
+._*
