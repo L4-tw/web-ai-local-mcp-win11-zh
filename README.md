@@ -45,8 +45,8 @@
 ### 2. 下載與設定
 
 ```powershell
-git clone https://github.com/729-chazi/web-ai-local-mcp.git
-cd web-ai-local-mcp
+git clone https://github.com/c112147133-sudo/web-ai-local-mcp-win11-zh.git
+cd web-ai-local-mcp-win11-zh
 Copy-Item .env.example .env
 notepad .env
 ```
@@ -88,6 +88,17 @@ MCP_REQUIRE_CHANGE_SUMMARY=0
 4. **強烈建議：將工具權限改成「一律允許」**
    連線後點進剛新增的自訂 MCP 應用程式詳細頁面，在 **「應用程式動作」** 下將 **寫入／刪除** 以及各項工具（`List files`、`Read file`、`Edit file`、`Run command` 等）的權限統一切換為 **「一律允許」**，否則 AI 每次讀檔或改程式都會跳出確認視窗，嚴重打斷工作流程。
 5. 在本機瀏覽器開新分頁前往 **`http://127.0.0.1:18204/activity`**，即可即時監控各對話的檔案異動與紅綠 Diff。
+
+### 5. 在網頁版對話啟用工具與接續工作（實戰教學）
+
+1. **新對話先掛載應用程式**：開啟新對話後，在輸入框輸入 `@` 並選取剛新增的應用程式（例如 `Web Ai Local Mcp`），或從輸入框左下角 `+` 號選單啟用；同一個對話內後續訊息通常不需重複 `@`，若發現 AI 忘記呼叫工具時再 `@` 提醒一次即可。
+2. **與 Antigravity（AG）接棒的建議開頭提示詞**：
+   ```text
+   請先呼叫 list_skills 和 read_skill 讀取我的全域 AGENTS.md 與專案規範，
+   再使用 read_file 查看目標專案目前的進度，之後再開始修改檔案。
+   全程請使用台灣繁體中文回覆，且不要使用 Emoji。
+   ```
+3. **關於在網頁版執行 Git 推送**：部分網頁版 AI 平台會在雲端攔截包含外部網站網址的工具呼叫（例如 `git push` 或 `git remote set-url` 帶入 `https://github.com/...` 時會回報 `PERMISSION_DENIED`）。建議讓網頁版專注在改程式與本機 `git commit`，最後的 `git push` 回到本機 PowerShell 執行即可。
 
 ## 注意事項與常見問題
 
