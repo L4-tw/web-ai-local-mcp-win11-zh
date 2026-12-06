@@ -45,7 +45,7 @@
 ### 2. 下載與設定
 
 ```powershell
-git clone https://github.com/c112147133-sudo/web-ai-local-mcp-win11-zh.git
+git clone https://github.com/L4-tw/web-ai-local-mcp-win11-zh.git
 cd web-ai-local-mcp-win11-zh
 Copy-Item .env.example .env
 notepad .env
